@@ -20,7 +20,7 @@ ERROR = "invalid revocation request"
 STAGES = ("request", "hint", "family", "cascade", "audit")
 HINTS = ("refresh_token", "access_token")
 KIND_OF_HINT = {"refresh_token": "refresh", "access_token": "access"}
-TOKEN_PATTERN = re.compile(r"(rt|at)_[0-9a-f]{12,32}")
+TOKEN_PATTERN = re.compile(r"(rt|at)_[0-9a-f]{20,32}")
 CLIENT_PATTERN = re.compile(r"[a-z]{2,8}-[0-9]{3,6}")
 FAMILY_PATTERN = re.compile(r"fam-[0-9]{2,4}")
 REQUIRED = ("token", "token_type_hint", "client_id")
@@ -51,7 +51,9 @@ def parse_revocation(text):
         fields[key] = value
     if set(fields) != set(REQUIRED):
         raise ValueError(ERROR)
-    token = _text(fields["token"], 40).lower()
+    # The charset is part of the wire format: never normalize the case of a
+    # token, otherwise an uppercase token would be silently accepted.
+    token = _text(fields["token"], 40)
     if not TOKEN_PATTERN.fullmatch(token):
         raise ValueError(ERROR)
     if not CLIENT_PATTERN.fullmatch(fields["client_id"]):
@@ -69,7 +71,8 @@ def check_hint(token, hint):
     if hint not in HINTS:
         result["reason"] = "unknown_hint"
         return result
-    kind = KIND_OF_HINT[hint]
+    # The token prefix decides the kind; the hint never does.
+    kind = "refresh" if str(token).startswith("rt_") else "access"
     result.update(state="ok", kind=kind, hint_ignored=hint != kind + "_token")
     return result
 
@@ -92,30 +95,46 @@ def revoke_family(store, family, revoked=()):
         result["reason"] = "unknown_family"
         return result
     done = {str(item) for item in (revoked or ())}
-    fresh = tuple(token for token in known if token not in done)[:1]
-    result.update(state="ok", revoked=fresh,
-                  remaining=tuple(token for token in known if token not in done and token not in fresh))
+    # Whole-family cascade: every member not already revoked is revoked now.
+    fresh = tuple(token for token in known if token not in done)
+    result.update(state="ok", revoked=fresh, remaining=())
     return result
 
 
 def watermark(state):
     """Read the monotonically non decreasing revocation watermark."""
-    recorded = int(state.get("watermark", 0)) if isinstance(state, dict) else 0
-    revoked = tuple(state.get("revoked") or ()) if isinstance(state, dict) else ()
-    return len(revoked)
+    if not isinstance(state, dict):
+        return 0
+    revoked = tuple(state.get("revoked") or ())
+    try:
+        recorded = int(state.get("watermark", 0))
+    except (TypeError, ValueError):
+        recorded = 0
+    # The watermark is the larger of the recorded value and the revoked count,
+    # so it can only ever move upwards.
+    return max(recorded, len(revoked))
 
 
 def audit_entry(kind, token, client_id, family):
     """Render one audit line for a revocation decision."""
-    return "|".join(("revoke", kind, token, str(family)))
+    # Action, result, token, client and family -- all five, in that order.
+    return "|".join(("revoke", kind, token, str(client_id), str(family)))
 
 
 def _reject(result, stage, reason):
     result["state"] = "rejected"
-    result["stage"] = STAGES[max(0, STAGES.index(stage) - 1)]
+    result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    idx = STAGES.index(stage)
+    # The walk stops at the refusing stage, which counts as walked.
+    result["stages"] = list(STAGES[: idx + 1])
+    # A refusal yields no token, kind, client, revoked set or audit line.
     result["token"] = ""
+    result["kind"] = ""
+    result["client_id"] = ""
+    result["revoked"] = ()
+    result["watermark"] = 0
+    result["audit"] = ""
     return result
 
 
@@ -135,27 +154,62 @@ def revoke_request(text, store, state=None):
     }
     current = state if isinstance(state, dict) else {}
     prior = tuple(sorted({str(item) for item in (current.get("revoked") or ())}))
-    recorded = int(current.get("watermark", 0))
+    try:
+        recorded = int(current.get("watermark", 0))
+    except (TypeError, ValueError):
+        recorded = 0
+
+    # Stage 1: request.
     try:
         request = parse_revocation(text)
     except (TypeError, ValueError):
         return _reject(result, "request", "malformed_request")
+
+    # Stage 2: hint.  An unrecognizable hint value is a format error; a merely
+    # wrong hint is ignored because the token prefix decides the kind.
     hint = check_hint(request["token"], request["hint"])
     if hint["state"] != "ok":
         return _reject(result, "hint", hint["reason"])
+
+    # Stage 3: family lookup.
     family = store.get(request["token"]) if isinstance(store, dict) else None
     if family is None:
-        return _reject(result, "family", "unknown_token")
+        # An unknown token still answers successfully: the response must not
+        # reveal whether the token exists.  Nothing is written to the revoked
+        # set and the watermark does not move.
+        result.update(
+            state="accepted",
+            stage="audit",
+            stages=list(STAGES),
+            reason="unknown_token",
+            token=request["token"],
+            kind=hint["kind"],
+            client_id=request["client_id"],
+            revoked=prior,
+            watermark=max(recorded, len(prior)),
+            audit=audit_entry("unknown", request["token"], request["client_id"], "none"),
+        )
+        return result
+
+    # Stage 4: whole-family cascade.
     cascade = revoke_family(store, family, prior)
     if cascade["state"] != "ok":
         return _reject(result, "cascade", cascade["reason"])
     fresh = cascade["revoked"]
-    if not fresh and request["token"] in prior:
-        return _reject(result, "cascade", "already_revoked")
-    else:
+
+    if fresh:
         reason = "revoked"
-        line = audit_entry("revoked", request["token"], request["client_id"], family)
-    after = tuple(sorted(set(prior) | set(fresh)))
+        audit_kind = "revoked"
+        # Union with the existing set, kept in byte order.
+        after = tuple(sorted(set(prior) | set(fresh)))
+    else:
+        # Replaying a request for a token whose family is already revoked must
+        # succeed without moving the set or the watermark.
+        reason = "already_revoked"
+        audit_kind = "already"
+        after = prior
+
+    # Stage 5: audit.
     result.update(
         state="accepted",
         stage="audit",
@@ -165,7 +219,7 @@ def revoke_request(text, store, state=None):
         kind=hint["kind"],
         client_id=request["client_id"],
         revoked=after,
-        watermark=watermark({"revoked": after, "watermark": recorded}),
-        audit=line,
+        watermark=max(recorded, len(after)),
+        audit=audit_entry(audit_kind, request["token"], request["client_id"], family),
     )
     return result
